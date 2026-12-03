@@ -185,6 +185,31 @@ def free_port() -> int:
         s.close()
 
 
+def post_json_async(base: str, path: str, body: dict, timeout: float = 20.0) -> subprocess.Popen:
+    """在独立进程里发 POST（仅标准库），用于并发场景下后台挂一个诊断请求。"""
+    helper = (
+        "import json,sys,urllib.request;"
+        "req=urllib.request.Request(sys.argv[1], data=json.dumps(json.loads(sys.argv[2])).encode(),"
+        "method='POST', headers={'Content-Type':'application/json'});"
+        "sys.stdout.write(urllib.request.urlopen(req, timeout=%s).read().decode())"
+        % timeout
+    )
+    return subprocess.Popen(
+        [sys.executable, "-c", helper, base.rstrip("/") + path, json.dumps(body)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def read_proc_json(proc: subprocess.Popen, timeout: float = 25.0) -> Any:
+    try:
+        raw, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise
+    return json.loads(raw.decode("utf-8", "replace"))
+
+
 # ---------------------------------------------------------------- 场景
 
 def run_scenarios(control_base: str, front_host: str, front_port: int, spawned: bool) -> int:
@@ -469,6 +494,122 @@ def run_scenarios(control_base: str, front_host: str, front_port: int, spawned: 
          and ctr.get("connections_dispatched", 0) > 0
          and ctr.get("connections_closed_on_generation_exit", 0) >= 1,
          f"counters={ctr}")
+
+    # ---- 场景 8：查询故障诊断 /control/diagnose ----
+    section("场景 8：诊断 API——健康 / 入口故障 / 探测中换代 / 时限 / 非阻塞")
+    # 前置：系统处于健康现役状态（场景 6 末尾已恢复且 active 未受失败演练影响）
+    st, status = ctrl_request(control_base, "GET", "/control/status")
+    diag_anchor = status.get("active") or {}
+    diag_pid = diag_anchor.get("pid")
+    diag_gid = diag_anchor.get("generation")
+    must("诊断前置：存在就绪现役进程", bool(diag_pid), f"active={diag_anchor}")
+
+    # 8.1 健康链路：入口完整成功 → healthy，直连短路，确认现役 pid
+    st, diag = ctrl_request(control_base, "POST", "/control/diagnose", {"timeout_s": 5})
+    must("健康诊断返回 200 且 diagnosis=healthy",
+         st == 200 and diag.get("diagnosis") == "healthy" and diag.get("locatable") is True,
+         f"status={st} diag={str(diag)[:200]}")
+    must("健康诊断确认的进程号等于现役 pid", diag.get("confirmed_pid") == diag_pid,
+         f"confirmed={diag.get('confirmed_pid')} active={diag_pid}")
+    probes = diag.get("probes", {})
+    must("健康诊断：front 探测 success 且身份一致，direct 短路 skipped",
+         probes.get("front", {}).get("evidence") == "success"
+         and probes.get("front", {}).get("identity_matches") is True
+         and probes.get("direct", {}).get("evidence") == "skipped",
+         f"probes={probes}")
+
+    # 8.2 入口故障：注入 backend_fail（中继连不上后端，入口 502），直连同一进程正常
+    st, fault = ctrl_request(control_base, "POST", "/control/relay-fault",
+                             {"mode": "backend_fail", "reason": "e2e-diag-entry-fail"})
+    must("打开中继 backend_fail 注入", st == 200 and fault.get("relay_fault_mode") == "backend_fail",
+         f"status={st}")
+    code_ef, _, body_ef, _ = front_get(front_host, front_port, "/ups/status", max_wait=8)
+    must("故障注入下普通入口查询得到 502", code_ef == 502 and b"backend_unreachable" in body_ef,
+         f"code={code_ef} body={body_ef[:100]!r}")
+    st, diag = ctrl_request(control_base, "POST", "/control/diagnose", {"timeout_s": 6})
+    must("入口故障诊断为 gateway_link_suspect（可定位，先查网关链路）",
+         st == 200 and diag.get("diagnosis") == "gateway_link_suspect"
+         and diag.get("locatable") is True and diag.get("generation_changed") is False,
+         f"diag={str(diag)[:220]}")
+    probes = diag.get("probes", {})
+    must("入口故障：front 明确 http_error(502)，direct 对同一 pid 完整成功",
+         probes.get("front", {}).get("evidence") == "http_error"
+         and probes.get("front", {}).get("http_status") == 502
+         and probes.get("direct", {}).get("evidence") == "success"
+         and probes.get("direct", {}).get("pid") == diag_pid
+         and probes.get("direct", {}).get("identity_matches") is True,
+         f"front={probes.get('front')} direct={probes.get('direct')}")
+    st, fault = ctrl_request(control_base, "POST", "/control/relay-fault", {"mode": "off"})
+    must("关闭中继故障注入", st == 200 and fault.get("relay_fault_mode") is None, f"status={st}")
+    st, diag = ctrl_request(control_base, "POST", "/control/diagnose", {"timeout_s": 3})
+    must("故障解除后诊断恢复 healthy", diag.get("diagnosis") == "healthy",
+         f"diag={diag.get('diagnosis')}")
+
+    # 8.3 探测中换代：stall 挂住入口探测，诊断进行时 start 换代 → inconclusive/generation_changed
+    st, status = ctrl_request(control_base, "GET", "/control/status")
+    old_pid = (status.get("active") or {}).get("pid")
+    ctrl_request(control_base, "POST", "/control/relay-fault",
+                 {"mode": "stall", "reason": "e2e-diag-swap"})
+    diag_proc = post_json_async(control_base, "/control/diagnose", {"timeout_s": 12})
+    time.sleep(1.5)  # 让入口探测进入挂起
+    # 等待期间控制面与查询面仍可用（控制面状态可查）
+    st, mid_status = ctrl_request(control_base, "GET", "/control/status", timeout=5)
+    must("诊断等待期间控制面仍可正常响应", st == 200 and mid_status.get("active") is not None,
+         f"status={st}")
+    st, swapped = ctrl_request(control_base, "POST", "/control/start",
+                               {"reason": "e2e-swap-during-diag"})
+    new_pid = (swapped.get("active") or {}).get("pid")
+    must("诊断等待期间启停接口照常完成换代", st == 200 and new_pid and new_pid != old_pid,
+         f"old={old_pid} new={new_pid}")
+    try:
+        diag = read_proc_json(diag_proc, timeout=20)
+    except Exception as exc:  # noqa: BLE001
+        diag = {}
+        must("诊断请求在换代后返回结果", False, repr(exc))
+    must("探测中换代 → inconclusive 且 reason=generation_changed（不可定位并说明原因）",
+         diag.get("diagnosis") == "inconclusive"
+         and diag.get("reason_code") == "generation_changed"
+         and diag.get("locatable") is False
+         and diag.get("generation_changed") is True,
+         f"diag={str(diag)[:240]}")
+    must("换代诊断回包同时给出锚定旧进程与现役新进程号",
+         (diag.get("anchor") or {}).get("pid") == old_pid
+         and (diag.get("active_now") or {}).get("pid") == new_pid,
+         f"anchor={diag.get('anchor')} active_now={diag.get('active_now')}")
+    ctrl_request(control_base, "POST", "/control/relay-fault", {"mode": "off"})
+
+    # 8.4 时限耗尽：无现役进程时，整次诊断在调用方给定时限处返回不可定位
+    ctrl_request(control_base, "POST", "/control/stop")
+    t0 = time.monotonic()
+    st, diag = ctrl_request(control_base, "POST", "/control/diagnose", {"timeout_s": 2})
+    elapsed_diag = time.monotonic() - t0
+    must("无现役进程且到时限 → inconclusive/no_active_worker",
+         st == 200 and diag.get("diagnosis") == "inconclusive"
+         and diag.get("reason_code") == "no_active_worker"
+         and diag.get("deadline_exceeded") is True,
+         f"diag={str(diag)[:200]}")
+    must("诊断耗时受 timeout_s 约束（约 2s 返回而非挂死）",
+         1.8 <= elapsed_diag <= 5.0, f"elapsed={elapsed_diag:.2f}s")
+
+    # 8.5 参数越界由 pydantic 拒绝（422），恢复服务
+    st, _ = ctrl_request(control_base, "POST", "/control/diagnose", {"timeout_s": 0.01})
+    must("timeout_s 越界返回 422", st == 422, f"status={st}")
+    st, recovered = ctrl_request(control_base, "POST", "/control/start",
+                                 {"reason": "e2e-diag-recover"})
+    must("诊断场景结束后正常 start 恢复服务", st == 200 and recovered.get("ok") is True,
+         f"status={st}")
+    st, diag = ctrl_request(control_base, "POST", "/control/diagnose", {"timeout_s": 3})
+    must("恢复后诊断 healthy 且确认新进程号",
+         diag.get("diagnosis") == "healthy"
+         and diag.get("confirmed_pid") == (recovered.get("active") or {}).get("pid"),
+         f"diag={str(diag)[:160]}")
+
+    # 8.6 诊断事件留痕
+    st, ev = ctrl_request(control_base, "GET", "/control/events?limit=500")
+    kinds = {e.get("kind") for e in ev.get("events", [])} if isinstance(ev, dict) else set()
+    must("事件流包含 diagnose_started / diagnose_finished / relay_fault_mode_changed",
+         {"diagnose_started", "diagnose_finished", "relay_fault_mode_changed"} <= kinds,
+         f"missing={ {'diagnose_started','diagnose_finished','relay_fault_mode_changed'} - kinds }")
 
     return failures
 

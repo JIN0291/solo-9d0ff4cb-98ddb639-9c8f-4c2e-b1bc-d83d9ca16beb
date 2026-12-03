@@ -124,11 +124,45 @@ section "7. 事件审计：换代 / 排队 / 拒绝 / 超时 / 连接关闭"
 cmd "curl -s '${CONTROL_URL}/control/events?limit=30' | python3 -m json.tool"
 $CURL "${CONTROL_URL}/control/events?limit=30" | pretty
 
+section "8. 查询故障诊断：健康 → 入口故障 → 探测中换代 → 恢复"
+cmd "健康链路诊断: curl -X POST ${CONTROL_URL}/control/diagnose -d '{\"timeout_s\":5}'"
+$CURL -X POST "${CONTROL_URL}/control/diagnose" \
+  -H 'Content-Type: application/json' -d '{"timeout_s":5,"reason":"demo-diag-healthy"}' \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print("结论:", d["diagnosis"], "| 确认进程号:", d["confirmed_pid"], "| 两路证据:", {k:v["evidence"] for k,v in d["probes"].items()})'
+
+cmd "注入中继 backend_fail（入口连不上后端），普通入口查询预期 502"
+$CURL -X POST "${CONTROL_URL}/control/relay-fault" \
+  -H 'Content-Type: application/json' -d '{"mode":"backend_fail","reason":"demo-entry-fail"}' >/dev/null
+$CURL -o /dev/null -w '入口查询 HTTP %{http_code}\n' "${FRONT_URL}/ups/status"
+cmd "诊断应提示 gateway_link_suspect（直连同一进程正常 → 先查网关链路）"
+$CURL -X POST "${CONTROL_URL}/control/diagnose" \
+  -H 'Content-Type: application/json' -d '{"timeout_s":6}' | pretty
+$CURL -X POST "${CONTROL_URL}/control/relay-fault" \
+  -H 'Content-Type: application/json' -d '{"mode":"off"}' >/dev/null
+
+cmd "注入 stall 挂住入口探测，诊断进行中触发换代 → inconclusive/generation_changed"
+$CURL -X POST "${CONTROL_URL}/control/relay-fault" \
+  -H 'Content-Type: application/json' -d '{"mode":"stall"}' >/dev/null
+$CURL -X POST "${CONTROL_URL}/control/diagnose" \
+  -H 'Content-Type: application/json' -d '{"timeout_s":12}' > "$TMP_DIR/diag.json" &
+DIAG_PID=$!
+sleep 2
+$CURL -X POST "${CONTROL_URL}/control/start" \
+  -H 'Content-Type: application/json' -d '{"reason":"demo-swap-during-diag"}' >/dev/null
+wait "$DIAG_PID"
+python3 -c 'import json; d=json.load(open("'"$TMP_DIR"'/diag.json")); print("结论:", d["diagnosis"], "/", d["reason_code"], "| 锚定旧 pid:", d["anchor"]["pid"], "→ 现役新 pid:", d["active_now"]["pid"])'
+$CURL -X POST "${CONTROL_URL}/control/relay-fault" \
+  -H 'Content-Type: application/json' -d '{"mode":"off"}' >/dev/null
+cmd "恢复后再诊断"
+$CURL -X POST "${CONTROL_URL}/control/diagnose" \
+  -H 'Content-Type: application/json' -d '{"timeout_s":3}' \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print("结论:", d["diagnosis"], "| 确认进程号:", d["confirmed_pid"])'
+
 cat <<EOF
 
 ${c_green}演示流程完成。${c_reset}
 进一步的原始 TCP 层全自动自测（队列打满 queue_full、2s/5s 超时、
-慢响应途中换代并断言半截流被截断且不混入新 PID、失败恢复，共 41 项检查）：
+慢响应途中换代并断言半截流被截断且不混入新 PID、失败恢复、查询故障诊断，共 61 项检查）：
 
   python3 scripts/e2e_check.py --mode target \\
       --control-url ${CONTROL_URL} --front-host ${FRONT_HOST} --front-port ${FRONT_PORT}

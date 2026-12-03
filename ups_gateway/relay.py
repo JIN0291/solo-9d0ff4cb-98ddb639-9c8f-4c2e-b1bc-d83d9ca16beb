@@ -91,6 +91,16 @@ class FrontRelay:
         self.events = events
         self._conn_seq = itertools.count(1)
         self.server: Optional[asyncio.AbstractServer] = None
+        # 演练用中继链路故障注入（默认关闭；由控制面 /control/relay-fault 切换）：
+        # - "backend_fail": 连接已分派到现役代际后，中继"连不上"该代际回环端口，
+        #   走与真实后端不可达完全相同的 502 backend_unreachable 路径；
+        # - "stall": 占用入口连接但不发起后端连接，直到故障解除或该代际退役
+        #   （退役时像普通钉定会话一样被关闭），用于演练"诊断进行中换代"。
+        self.fault_mode: Optional[str] = None
+
+    def set_fault_mode(self, mode: Optional[str]) -> None:
+        self.fault_mode = mode
+        self.events.add("relay_fault_mode_changed", mode=mode)
 
     async def start(self) -> asyncio.AbstractServer:
         # 关键：这个端口只在这里绑定一次，整个进程生命周期内不变。
@@ -213,7 +223,51 @@ class FrontRelay:
                 waiting=self.sup.waiting_count(),
             )
 
+            # 演练注入 stall：会话照常注册到代际（因此代际退役会关闭它，
+            # 与真实钉定连接的拆除路径一致），但在故障解除前不连后端、
+            # 不转发任何字节。诊断期间换代由此被确定性地制造出来。
+            if self.fault_mode == "stall":
+                stall_session = FrontSession(sid=conn_id, writer=writer)
+                gen.register_session(stall_session)
+                self.events.add(
+                    "relay_fault_stall_hold",
+                    conn=conn_id,
+                    generation=gen.gid,
+                    pid=gen.pid,
+                )
+                try:
+                    while self.fault_mode == "stall":
+                        if gen.state in ("retiring", "stopped", "crashed", "failed"):
+                            break
+                        await asyncio.sleep(0.1)
+                finally:
+                    gen.unregister_session(stall_session)
+                return
+
             # 3) 连接到这一代后端的回环 HTTP 端口（只连一次，不做任何重试/改写）。
+            # 演练注入 backend_fail：模拟中继到后端的连接失败，复用真实
+            # 不可达时的同一错误处理路径（502 backend_unreachable）。
+            if self.fault_mode == "backend_fail":
+                exc = OSError("simulated relay->backend connection failure (fault_mode=backend_fail)")
+                self.events.add(
+                    "backend_connect_failed",
+                    conn=conn_id,
+                    generation=gen.gid,
+                    injected=True,
+                    error=repr(exc),
+                )
+                await self._write_error_and_close(
+                    writer,
+                    http_error_response(
+                        502,
+                        "Bad Gateway",
+                        "backend_unreachable",
+                        f"连接钉定的代际 {gen.gid}（pid={gen.pid}）不可达：{exc!r}",
+                    ),
+                    conn_id=conn_id,
+                    code="backend_unreachable",
+                )
+                return
             try:
                 backend_reader, backend_writer = await asyncio.wait_for(
                     asyncio.open_connection(self.s.worker_host, gen.port),

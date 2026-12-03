@@ -49,13 +49,15 @@ ups_gateway/
   config.py       环境变量配置（端口、队列上限、超时、宽限）
   events.py       环形事件日志（/control/events）
   supervisor.py   Generation 代际管理：拉起/健康探测/原子切换/排队唤醒/退役关连接
-  relay.py        固定端口 TCP 中继：有界等待队列、503、连接钉定、双向泵
-  control.py      FastAPI 控制面
+  relay.py        固定端口 TCP 中继：有界等待队列、503、连接钉定、双向泵、演练故障注入
+  control.py      FastAPI 控制面（启停 / 模拟失败 / 诊断 / 中继故障注入）
+  diagnose.py     查询故障诊断：入口+直连两路实测、身份核对、结论决策（纯函数可单测）
   worker.py       UPS 样例 HTTP 子进程（FastAPI + uvicorn）
   main.py         入口：启动中继 + 控制面 + 自动拉起第一代 worker；信号优雅关停
 scripts/
   demo.sh         对 Compose 栈的交互式 curl 走查
-  e2e_check.py    41 项端到端断言（--mode spawn 自拉起 / --mode target 打已运行栈）
+  e2e_check.py    61 项端到端断言（--mode spawn 自拉起 / --mode target 打已运行栈）
+  diagnose_unit_check.py  诊断结论决策表单元测试（27 项，纯标准库、无网络）
 examples/api-examples.md   可复制的 curl API 样例与预期输出
 Dockerfile / docker-compose.yml / requirements.txt
 REPORT.md         收尾报告：做成了什么、实测结果、剩余事项
@@ -123,6 +125,8 @@ python3 scripts/e2e_check.py --mode spawn
 | `POST /control/simulate-start-failure` | 显式模拟启动失败（等价 `simulate_failure:true`） |
 | `POST /control/stop` | 撤下 active 并停止所有在跑代际；前端端口继续接入排队 |
 | `POST /control/restart` | stop → start 的显式换代（演示无就绪窗口） |
+| `POST /control/diagnose` | 查询故障诊断：固定入口 + 回环直连两路实测，给出排障起点（body `{"timeout_s": 8}`） |
+| `POST /control/relay-fault` | 演练用中继故障注入：`off` / `backend_fail`（入口 502）/ `stall`（入口挂起，演练诊断中换代） |
 
 UPS 查询面（经固定端口，由中继透传到当前代际 worker）：
 
@@ -135,7 +139,7 @@ UPS 查询面（经固定端口，由中继透传到当前代际 worker）：
 更多可复制样例见 [`examples/api-examples.md`](examples/api-examples.md)；
 实测过程与结果见 [`REPORT.md`](REPORT.md)。
 
-## 自测覆盖（scripts/e2e_check.py，41 项断言）
+## 自测覆盖（scripts/e2e_check.py，61 项断言）
 
 1. autostart 后固定端口返回样例状态且 PID 与 active 一致；
 2. `/control/start` 换代：同一端口、PID 变化、旧代际 `stopped`；
@@ -145,7 +149,29 @@ UPS 查询面（经固定端口，由中继透传到当前代际 worker）：
 5. 排队超时精确返回 `503 no_ready_worker`，耗时与配置一致；
 6. 模拟启动失败返回 500 且带回子进程日志；失败后 active 为 null 时空档查询得 503；
    正常 start 恢复；已有 active 时失败演练不中断现服务；
-7. 事件类型完整、计数器符合预期。
+7. 事件类型完整、计数器符合预期；
+8. 诊断 API：健康 `healthy`（直连短路）；入口故障 `gateway_link_suspect`
+   （front 502 + direct 同 pid 成功）；探测中换代 `inconclusive/generation_changed`
+   （回包带新旧两个进程号）；无现役到时限 `inconclusive/no_active_worker`；
+   `timeout_s` 越界 422；诊断等待期间控制面/启停照常；诊断事件留痕。
+   结论判定另有 `scripts/diagnose_unit_check.py` 27 项决策表单测
+   （含两路都失败的 `worker_query_failed` 全证据组合）。
+
+## 设计说明：诊断 API 如何决定"从哪一段查起"
+
+诊断开始时先锚定现役代际（gid + pid + 回环端口）。两路探测都只认**完整成功响应**：
+HTTP 200、完整合法 JSON、含 `pid`/`ups`、连接正常结束，且响应里的 pid/代际与锚定
+进程一致；中继自造的 502/503、连接拒绝归为"明确失败"，挂起/截断/超时归为"证据不足"。
+
+- 入口成功即短路 `healthy`，不再直连；
+- 入口明确失败 + 直连同一进程成功 → `gateway_link_suspect`（问题在网关链路）；
+- 两路都明确失败 → `worker_query_failed`（问题在 worker / 设备侧）；
+- 任一路证据不足或到 `timeout_s` → `inconclusive/deadline_exceeded`；
+- 探测前后发现 active 已不是锚定代际（换代/停止/崩溃），或响应身份不符 →
+  `inconclusive/generation_changed`，绝不把两个进程的证据拼成一个结论。
+
+诊断协程与中继、控制面同事件循环且**不获取 `_control_lock`**，只用异步裸 socket
+发一次 `Connection: close` 的 HTTP/1.1 请求，因此等待证据期间查询与启停都不被阻塞。
 
 ## 设计说明：为什么半截响应不可能被新进程续写
 

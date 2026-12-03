@@ -186,7 +186,122 @@ curl -s "$C/control/events?limit=100" | python3 -m json.tool
 关键事件类型：`gateway_listening`、`worker_spawned`、`worker_ready`、
 `active_swapped`、`worker_stopping`、`generation_connections_closed`、
 `worker_stopped`、`worker_exited`、`start_failed`、`queue_rejected`、
-`wait_timeout`、`connection_dispatched`、`connection_pump_end`。
+`wait_timeout`、`connection_dispatched`、`connection_pump_end`、
+`diagnose_started`、`diagnose_finished`、`relay_fault_mode_changed`。
+
+## 11. 查询故障诊断（值班排障：该从哪一段查起）
+
+`POST /control/diagnose` 在调用方给定的总时限 `timeout_s`（0.5–30s，默认 8s）内，
+沿两条路径各实测一次 `GET /ups/status`，**不持有启停锁，等待期间正常查询与
+start/stop 都可并发**：
+
+- `front`：经固定查询端口 `$F`（网关入口链路：排队 → 钉定代际 → 裸字节中继）；
+- `direct`：绕过网关，回环直连诊断开始时锚定的**同一个现役 worker 进程**。
+
+只有收到"完整成功响应"（HTTP 200、合法完整 JSON、含 `pid`/`ups`、响应正常结束、
+且 pid/代际与现役进程一致）才算成功。回包附每路探测的实测证据与能确认的进程号。
+
+### 11.1 链路正常
+
+```bash
+curl -s -X POST $C/control/diagnose \
+  -H 'Content-Type: application/json' \
+  -d '{"timeout_s": 5, "reason": "nightly-check"}' | python3 -m json.tool
+```
+
+```json
+{
+  "ok": true,
+  "diagnosis": "healthy",
+  "locatable": true,
+  "reason_code": null,
+  "message": "固定查询端口实测 /ups/status 成功，现役进程 gen-001-…（pid=1234）返回完整状态，整条查询链路正常。",
+  "anchor": {"generation": "gen-001-…", "pid": 1234, "listen": "127.0.0.1:54213"},
+  "active_now": {"generation": "gen-001-…", "pid": 1234},
+  "confirmed_pid": 1234,
+  "generation_changed": false,
+  "deadline_exceeded": false,
+  "timeout_s": 5.0,
+  "elapsed_s": 0.004,
+  "probes": {
+    "front":  {"route": "front",  "target": "127.0.0.1:8080", "evidence": "success",
+               "http_status": 200, "pid": 1234, "identity_matches": true, "ok": true},
+    "direct": {"route": "direct", "target": "127.0.0.1:54213", "evidence": "skipped",
+               "error": "入口已拿到现役进程的完整成功响应，按短路规则不再直连"}
+  }
+}
+```
+
+### 11.2 入口失败、直连正常 → 先查网关链路
+
+先用演练开关把中继到后端的连接打断（生产排障时这一步对应真实的中继/链路故障）：
+
+```bash
+# 演练注入：中继分派后"连不上"后端，入口查询收到 502 backend_unreachable
+curl -s -X POST $C/control/relay-fault \
+  -H 'Content-Type: application/json' -d '{"mode": "backend_fail"}'
+curl -s -o /dev/null -w '入口查询 HTTP %{http_code}\n' $F/ups/status   # HTTP 502
+
+# 诊断：入口明确失败，但直连同一进程能读到完整状态
+curl -s -X POST $C/control/diagnose -H 'Content-Type: application/json' \
+  -d '{"timeout_s": 6}' | python3 -m json.tool
+```
+
+```json
+{
+  "diagnosis": "gateway_link_suspect",
+  "locatable": true,
+  "message": "固定端口入口探测失败，但绕过网关直连现役进程 gen-001-…（pid=1234）能读到完整 UPS 状态：工作进程本身正常，请优先检查网关链路（中继转发、排队等待、连接管理等）。",
+  "confirmed_pid": 1234,
+  "probes": {
+    "front":  {"evidence": "http_error", "http_status": 502,
+               "body_excerpt": "{\"ok\": false, \"error\": \"backend_unreachable\", …"},
+    "direct": {"evidence": "success", "http_status": 200, "pid": 1234,
+               "identity_matches": true, "ok": true}
+  }
+}
+```
+
+### 11.3 两路都明确失败 → 工作进程的查询本身失败
+
+入口与回环直连对**同一个现役进程**都拿到明确失败证据（HTTP 非 200 / 200 但响应体
+残缺 / 连接被拒 / 响应身份不符）时：
+
+```json
+{
+  "diagnosis": "worker_query_failed",
+  "locatable": true,
+  "message": "固定端口入口与回环直连对同一现役进程 gen-001-…（pid=1234）的 /ups/status 探测均明确失败：网关入口与直连现象一致，工作进程的查询本身失败，请先排查 worker / UPS 设备侧。",
+  "probes": {"front": {"evidence": "connect_error", …},
+             "direct": {"evidence": "http_error", "http_status": 500, …}}
+}
+```
+
+### 11.4 无法定位（不猜测）：时限耗尽 / 期间换代
+
+- 到 `timeout_s` 仍缺关键证据（任一路超时或只拿到截断响应）→
+  `inconclusive / deadline_exceeded`，可加大 `timeout_s` 重试；
+- 整个时限内没有就绪现役进程 → `inconclusive / no_active_worker`；
+- 诊断期间发生换代 / 停止 / 崩溃，两路结果归不到同一个现役进程 →
+  `inconclusive / generation_changed`，回包同时给出锚定的旧进程号与现役新进程号。
+
+```bash
+# 演练"探测中换代"：stall 让入口探测挂起，另开终端触发 start 换代
+curl -s -X POST $C/control/relay-fault -H 'Content-Type: application/json' -d '{"mode": "stall"}'
+curl -s -X POST $C/control/diagnose -H 'Content-Type: application/json' -d '{"timeout_s": 12}' &
+sleep 2
+curl -s -X POST $C/control/start -H 'Content-Type: application/json' -d '{"reason": "cutover"}'
+wait
+# → {"diagnosis": "inconclusive", "reason_code": "generation_changed",
+#    "anchor": {"pid": 1234, …}, "active_now": {"pid": 1289, …}, "generation_changed": true}
+
+# 解除演练注入
+curl -s -X POST $C/control/relay-fault -H 'Content-Type: application/json' -d '{"mode": "off"}'
+```
+
+`relay-fault` 的 `mode` 仅支持 `off`（默认，恢复正常中继）、`backend_fail`
+（入口 502）、`stall`（入口挂起直到解除或代际退役）；非法值返回 422。
+`/control/status` 中的 `relay_fault_mode` 字段可随时查看当前注入状态。
 
 ## 一键演示与全自动自测
 

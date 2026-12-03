@@ -170,6 +170,10 @@ class Supervisor:
     def active_gid(self) -> Optional[str]:
         return self._active.gid if self._active is not None else None
 
+    def active_generation(self) -> Optional[Generation]:
+        """当前现役代际对象（诊断用于锚定 pid/回环端口与核对换代）；可能为 None。"""
+        return self._active
+
     async def wait_for_active(self, timeout: float) -> Generation:
         """等待一个就绪的 active 代际；超时抛 WaitTimeout。"""
         if self._active is not None and self._active.ready:

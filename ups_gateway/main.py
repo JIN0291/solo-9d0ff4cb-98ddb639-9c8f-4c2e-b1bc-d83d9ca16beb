@@ -22,6 +22,7 @@ import uvicorn
 
 from .config import Settings
 from .control import create_control_app
+from .diagnose import Diagnostics
 from .events import EventLog
 from .relay import FrontRelay
 from .supervisor import Supervisor
@@ -75,7 +76,12 @@ async def run() -> int:
         flush=True,
     )
 
-    app = create_control_app(supervisor, events)
+    app = create_control_app(
+        supervisor,
+        events,
+        relay=relay,
+        diagnostics=Diagnostics(settings, supervisor, events),
+    )
     uvicorn_config = uvicorn.Config(
         app,
         host=settings.control_host,

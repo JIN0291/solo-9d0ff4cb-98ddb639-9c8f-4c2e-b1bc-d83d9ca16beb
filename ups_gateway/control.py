@@ -1,4 +1,4 @@
-"""FastAPI 控制面：启停 UPS 工作子进程、模拟启动失败、查询状态与事件。"""
+"""FastAPI 控制面：启停 UPS 工作子进程、模拟启动失败、查询故障诊断、查询状态与事件。"""
 from __future__ import annotations
 
 from typing import Any, Dict, Optional
@@ -7,7 +7,9 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from .diagnose import Diagnostics
 from .events import EventLog
+from .relay import FrontRelay
 from .supervisor import StartFailed, Supervisor
 
 
@@ -21,7 +23,32 @@ class RestartRequest(BaseModel):
     reason: Optional[str] = None
 
 
-def create_control_app(supervisor: Supervisor, events: EventLog) -> FastAPI:
+class DiagnoseRequest(BaseModel):
+    timeout_s: float = Field(
+        default=8.0,
+        ge=0.5,
+        le=30.0,
+        description="整次诊断的总时限（秒）；等待期间正常查询与启停不受影响",
+    )
+    reason: Optional[str] = Field(default=None, description="可选的诊断原因，记入事件日志")
+
+
+class RelayFaultRequest(BaseModel):
+    # off(默认) 关闭注入；backend_fail 模拟中继连不上后端（入口 502）；
+    # stall 占用入口连接不转发，直到解除或代际退役（演练诊断期间换代）
+    mode: str = Field(
+        default="off",
+        description="中继故障注入：off / backend_fail / stall",
+    )
+    reason: Optional[str] = None
+
+
+def create_control_app(
+    supervisor: Supervisor,
+    events: EventLog,
+    relay: Optional[FrontRelay] = None,
+    diagnostics: Optional[Diagnostics] = None,
+) -> FastAPI:
     app = FastAPI(
         title="UPS 固定端口换代接入服务 - 控制面",
         version="1.0.0",
@@ -43,6 +70,8 @@ def create_control_app(supervisor: Supervisor, events: EventLog) -> FastAPI:
                 "start_failure": "POST /control/simulate-start-failure",
                 "stop": "POST /control/stop",
                 "restart": "POST /control/restart",
+                "diagnose": "POST /control/diagnose  body: {\"timeout_s\": 8}",
+                "relay_fault_injection": "POST /control/relay-fault  body: {\"mode\": \"off|backend_fail|stall\"}",
                 "ups_query_via_stable_port": "GET http://<host>:8080/ups/status",
                 "ups_partial_stream_demo": "GET http://<host>:8080/ups/partial?chunks=40&delay=0.25",
             },
@@ -55,7 +84,10 @@ def create_control_app(supervisor: Supervisor, events: EventLog) -> FastAPI:
 
     @app.get("/control/status", tags=["control"])
     async def status() -> Dict[str, Any]:
-        return supervisor.status()
+        payload = supervisor.status()
+        if relay is not None:
+            payload["relay_fault_mode"] = relay.fault_mode
+        return payload
 
     @app.get("/control/events", tags=["control"])
     async def events_list(limit: int = 100) -> Dict[str, Any]:
@@ -128,6 +160,59 @@ def create_control_app(supervisor: Supervisor, events: EventLog) -> FastAPI:
             "action": "restart",
             "stopped_generations": stopped,
             "active": gen.public(),
+        }
+
+    @app.post("/control/diagnose", tags=["diagnose"])
+    async def diagnose(req: DiagnoseRequest) -> Any:
+        """查询故障诊断：固定入口 + 回环直连两路实测 /ups/status。
+
+        诊断不持有启停控制锁，等待证据期间正常查询与 start/stop 均可并发；
+        结论与每路探测的实测结果、能确认的 worker 进程号一并返回。
+        """
+        if diagnostics is None:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "ok": False,
+                    "error": "diagnostics_unavailable",
+                    "message": "诊断组件未装配（relay 未注入控制面）",
+                },
+            )
+        return await diagnostics.run(req.timeout_s, reason=req.reason)
+
+    @app.post("/control/relay-fault", tags=["diagnose"])
+    async def relay_fault(req: RelayFaultRequest) -> Any:
+        """中继链路故障注入开关（演练用；等价定位见 diagnose 的 gateway_link_suspect）。"""
+        if relay is None:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "ok": False,
+                    "error": "relay_unavailable",
+                    "message": "中继组件未注入控制面",
+                },
+            )
+        mode = None if req.mode in ("off", "", "none") else req.mode
+        if mode not in (None, "backend_fail", "stall"):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "ok": False,
+                    "error": "bad_fault_mode",
+                    "message": "mode 只支持 off / backend_fail / stall",
+                    "received": req.mode,
+                },
+            )
+        relay.set_fault_mode(mode)
+        return {
+            "ok": True,
+            "action": "relay-fault",
+            "relay_fault_mode": relay.fault_mode,
+            "reason": req.reason,
+            "note": (
+                "backend_fail=入口经中继连后端失败(502)；stall=入口连接挂起直到解除或代际退役；"
+                "off=恢复正常裸字节中继。"
+            ),
         }
 
     return app

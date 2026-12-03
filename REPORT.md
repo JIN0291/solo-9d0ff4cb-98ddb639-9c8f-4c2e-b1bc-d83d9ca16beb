@@ -141,12 +141,83 @@ python3 -m ups_gateway.main &
 python3 scripts/e2e_check.py --mode spawn
 ```
 
-## 四、剩余事项 / 建议
+## 四、查询故障诊断 API（本次新增）
+
+### 4.1 做成了什么
+
+给控制面新增 `POST /control/diagnose`（`ups_gateway/diagnose.py`），帮助值班员
+判断 UPS 查询故障该从哪一段查起。诊断开始先**锚定现役代际**（gid + pid + 回环端口），
+随后在调用方给定的总时限 `timeout_s`（0.5–30s，默认 8s，越界 422）内沿两路实测
+`GET /ups/status`：
+
+- `front`：经固定查询端口 8080 走完整网关链路（排队 → 钉定代际 → 裸字节中继）；
+- `direct`：绕过网关，回环直连**同一个现役 worker 进程**。
+
+只把"HTTP 200 + 完整合法 JSON + 含 `pid`/`ups` + 响应正常结束 + pid/代际与锚定
+进程一致"计为完整成功；中继自造的 502/503、连接拒绝、非 200、200 但 JSON 残缺
+计为**明确失败**；挂起/截断/超时计为**证据不足**。结论（纯函数 `decide_verdict`
+决策，27 项决策表单测覆盖全分支）：
+
+| 结论 | 触发条件 | 值班动作 |
+|---|---|---|
+| `healthy`（可定位） | 入口即拿到现役进程完整成功响应（直连短路跳过） | 链路正常，无需处理 |
+| `gateway_link_suspect`（可定位） | 入口明确失败，直连同一进程完整成功 | 先查网关链路（中继/排队/连接管理） |
+| `worker_query_failed`（可定位） | 两路对同一进程都明确失败 | 先查 worker / UPS 设备侧 |
+| `inconclusive` + `deadline_exceeded` / `no_active_worker`（不可定位） | 到时限仍缺证据，或时限内一直无现役进程 | 加大超时 / 先 start 恢复，再诊断 |
+| `inconclusive` + `generation_changed`（不可定位） | 诊断期间换代/停止/崩溃，或响应身份不符，两路结果归不到同一进程 | 进程稳定后重新诊断 |
+
+回包附每路探测的完整实测结果（evidence、HTTP 状态、pid、身份核对、错误、耗时、
+响应摘录）、锚定进程号 `confirmed_pid`、`anchor` 与现役 `active_now` 两个进程号。
+
+**不阻塞保证**：诊断协程与中继/控制面同事件循环，不获取 `_control_lock`，只用
+异步裸 socket 发一次 `Connection: close` 请求；实测诊断挂起等待期间，控制面
+状态查询与 `start/stop` 换代均照常完成（e2e 场景 8.3 断言）。
+
+为可重复演练两个规定动作，另加演练开关 `POST /control/relay-fault`
+（`off` / `backend_fail` / `stall`，风格对齐既有 `simulate_failure`，默认关闭，
+状态在 `/control/status` 的 `relay_fault_mode` 可见）：
+
+- `backend_fail`：中继分派后模拟连不上后端，入口走真实的 502 `backend_unreachable`
+  路径 → 稳定复现"入口故障"；
+- `stall`：入口连接照常注册到代际但挂起不转发，代际退役时按普通钉定会话被关闭
+  → 稳定复现"诊断进行中换代"。
+
+### 4.2 实测结果（2026-12-03，本沙箱无 Docker，用同版本依赖本地实例验证）
+
+- 决策表单测 `scripts/diagnose_unit_check.py`：**27/27 通过**（含 worker 两路
+  失败的 4×4 证据组合、换代优先级、超时/截断保守不可定位）。
+- 端到端 `scripts/e2e_check.py`：由 41 项扩到 **61 项，spawn 与 target 两种模式
+  均 61/61 通过、退出码 0**，原有换代/排队/截断/失败恢复场景零回归。
+- Compose 默认参数实例（队列 16、等待 5s、宽限 3s，等价容器内配置）上人工实测：
+  - 健康：`healthy`，front success / direct skipped，确认现役 pid；
+  - **入口故障**：注入 backend_fail 后入口查询 502，诊断
+    `gateway_link_suspect`，front=http_error 502、direct=success 且为同一 pid；
+  - **探测中换代**：stall 挂住入口探测后执行 start，约 4s 内得
+    `inconclusive/generation_changed`，回包带锚定旧 pid 与现役新 pid；
+  - 无现役到时限：2.00s 返回 `inconclusive/no_active_worker`；
+  - `timeout_s` 越界与非法 fault mode 均 422；解除注入后恢复 `healthy`。
+- `bash scripts/demo.sh` 新增第 8 节走查，对在跑实例实跑 exit=0。
+
+### 4.3 改动文件
+
+- 新增 `ups_gateway/diagnose.py`（探测 + 决策 + 回包组装）、
+  `scripts/diagnose_unit_check.py`（决策表单测）；
+- 改 `ups_gateway/relay.py`（故障注入开关与 stall/backend_fail 分支）、
+  `ups_gateway/control.py`（两个新端点、status 暴露注入状态）、
+  `ups_gateway/supervisor.py`（`active_generation()` 访问器）、
+  `ups_gateway/main.py`（装配 Diagnostics 并注入控制面）；
+- 改 `scripts/e2e_check.py`（场景 8，+20 断言）、`scripts/demo.sh`（第 8 节）、
+  `README.md`、`examples/api-examples.md`（第 11 节可复制样例）。
+- Dockerfile / docker-compose.yml / requirements.txt 无需变更：新能力只用标准库，
+  不引入新依赖；`docker compose up --build` 启动方式与端口映射保持不变。
+
+## 五、剩余事项 / 建议
 
 1. **未在本沙箱实跑 Docker Compose 构建与启动**（环境无任何容器运行时且无 root）。
    Dockerfile 与 compose 已按标准写法编写、YAML 已校验、锁定依赖在本机 PyPI
-   实际安装成功，应用逻辑已用同版本 FastAPI/Uvicorn 完整验证；建议在有 Docker
-   的环境执行一次 `docker compose up --build` 并跑 target 自测做最终确认。
+   实际安装成功，应用逻辑已用同版本 FastAPI/Uvicorn 完整验证（含 Compose 默认
+   参数的 target 实例）；建议在有 Docker 的环境执行一次 `docker compose up --build`
+   并跑 target 自测做最终确认。
 2. 生产化可再加：控制面鉴权（token / mTLS）、前端访问日志与 Prometheus 指标、
    事件持久化（当前为内存环形缓冲，重启清空）、UPS 真实协议驱动（当前为样例数据，
    `worker._sample_ups()` 处替换为 NUT/SNMP/厂商 SDK 即可，中继与换代机制不变）。
@@ -155,7 +226,9 @@ python3 scripts/e2e_check.py --mode spawn
    半截响应不续写）。若将来需要对短请求做 drain，可在 `_retire` 前增加
    停止新分派 + 有界等待在途请求完成的阶段，但需重新评估与"半截流立即截断"
    要求的取舍。
-4. 仓库文件目前均为未跟踪/未提交状态（按约定未自行 commit）；如需入库，建议
+4. `relay-fault` 故障注入端点仅为演练/自测设计，无鉴权且能真实打断入口链路，
+   生产部署前应配合控制面鉴权收口，或按环境变量开关禁用。
+5. 仓库文件目前均为未跟踪/未提交状态（按约定未自行 commit）；如需入库，建议
    提交 `ups_gateway/`、`scripts/`、`examples/`、`Dockerfile`、
    `docker-compose.yml`、`requirements.txt`、`README.md`、`REPORT.md` 与
    `.gitignore`/`.dockerignore`。
